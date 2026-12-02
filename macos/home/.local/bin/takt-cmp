@@ -1,0 +1,14 @@
+#!/bin/bash
+# Toggle takt in/out, notify with the same icons as SwiftBar, commit in background.
+takt=/Users/mgreco/.local/bin/takt
+noti=/opt/homebrew/bin/noti
+
+$takt check > /dev/null
+read -r ts kind < <($takt cat 1 | tail -1)
+case $kind in
+  in)  msg="👨‍💻 Entrada ${ts:11:5}" ;;
+  out) msg="☕️ Salida ${ts:11:5}" ;;
+  *)   msg="❓ $kind" ;;
+esac
+$noti -t Takt -m "$msg" > /dev/null
+$takt commit > /dev/null &
