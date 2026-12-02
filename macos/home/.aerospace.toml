@@ -1,4 +1,5 @@
 config-version = 2
+automatically-unhide-macos-hidden-apps = true  # cmd-h hides nothing for long, without stealing the key from AltTab
 persistent-workspaces = ['1', '2', '3', '4', '5', '6', '7', '8', '9']
 
 # after-login-command = []
@@ -30,7 +31,7 @@ outer.right = 0
 outer.top = 0
 
 [mode.main.binding]
-cmd-h = [] # Disable 'hide application'
+# cmd-h is not bound so AltTab gets it (vim keys); automatically-unhide-macos-hidden-apps undoes the hide
 cmd-alt-h = []                                                           # Disable 'hide others'
 alt-f = 'fullscreen'
 alt-g = 'exec-and-forget open /System/Applications/Mission\ Control.app'
