@@ -1,4 +1,12 @@
 matches:
+- trigger: ";short"
+  replace: "{{out}}"
+  force_clipboard: true
+  vars:
+  - name: out
+    type: shell
+    params:
+      cmd: "pbpaste | ~/.local/bin/espanso_pi.sh short"
 - trigger: ";sum"
   replace: "{{out}}"
   force_clipboard: true
