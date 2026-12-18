@@ -156,21 +156,22 @@ run = 'layout floating'
 if.app-id = 'com.mitchellh.ghostty'
 run = ['move-node-to-workspace 1']
 
-# Test Chromes (chrome-devtools MCP) go to 8. They use a profile with no name, so their title ends in
-# "- Google Chrome"; mine end in "- Google Chrome - <profile>".
-[[on-window-detected]]
-if.app-id = 'com.google.Chrome'
-if.window-title-regex-substring = ' - Google Chrome$'
-run = ['move-node-to-workspace 8']
-
 [[on-window-detected]]
 if.app-id = 'com.google.Chrome'
 if.window-title-regex-substring = '(?i)(cuentas de google|google accounts|inicia sesión|iniciar sesión|sign in|^about:blank)'
 run = ['layout floating', 'move-node-to-workspace 2']
+check-further-callbacks = true
 
 [[on-window-detected]]
 if.app-id = 'com.google.Chrome'
 run = ['move-node-to-workspace 2']
+check-further-callbacks = true
+
+# Last for Chrome, so it runs after the moves to 2: test Chromes (chrome-devtools MCP) go to 8. Only their process
+# tells them apart from mine, so a script does it.
+[[on-window-detected]]
+if.app-id = 'com.google.Chrome'
+run = ['exec-and-forget /Users/mgreco/.local/bin/aero-test-chrome']
 
 [[on-window-detected]]
 if.app-id = 'com.tinyspeck.slackmacgap'

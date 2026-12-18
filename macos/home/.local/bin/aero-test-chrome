@@ -1,0 +1,11 @@
+#!/bin/sh
+# Moves the windows of the test Chrome (chrome-devtools MCP) to workspace 8. AeroSpace runs it when a Chrome
+# window appears. Test and personal Chrome have the same app id and similar titles: only the process tells them
+# apart, because the test one runs with its own profile folder.
+A=/opt/homebrew/bin/aerospace
+pids=$(pgrep -f -- '--user-data-dir=.*chrome-devtools-mcp/chrome-profile') || exit 0
+$A list-windows --all --format '%{window-id} %{app-pid} %{workspace}' | while read -r id pid ws; do
+  [ "$ws" = 8 ] && continue
+  echo "$pids" | grep -qx "$pid" && $A move-node-to-workspace --window-id "$id" 8
+done
+exit 0
