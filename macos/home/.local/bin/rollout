@@ -1,12 +1,18 @@
 #!/usr/bin/env -S uv run --quiet --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["rich>=14"]
+# dependencies = ["textual==8.2.8", "textual-tty==0.6.1"]
 # ///
 """Watch the rollouts of the adserving services in the 5 DCs. Read only.
 
   rollout          the board, for a tmux or Rex pane
   rollout --once   print it once and exit
+
+Keys: up and down move, right shows the clusters of a service and left folds it,
+a marks the alerts as seen, o opens the PR (the CI run when CI failed), q quits.
+Enter opens sofka and k opens k9s inside the pane, read only, on the selected
+cluster or the worst one of a service. ctrl+] comes back to the board; a red
+alert meanwhile shows on the top row.
 
 Pods ready is not enough: after its rollout each DC soaks for 10 min with no
 restarts, no OOM kills and flat memory before it counts as stable. It does not
@@ -20,13 +26,11 @@ import math
 import os
 import queue
 import re
-import select
+import shutil
 import subprocess
 import sys
-import termios
 import threading
 import time
-import tty
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -34,8 +38,11 @@ from pathlib import Path
 from statistics import median
 
 from rich.console import Console, Group
-from rich.live import Live
 from rich.text import Text
+from textual.app import App
+from textual.binding import Binding
+from textual.widget import Widget
+from textual_tty import Terminal
 
 # repo, CI workflow, deployment (also its deploy/<name> dir and app label), short name
 SERVICES = [
@@ -62,6 +69,13 @@ MEM_FOR = 3 * MIN
 MEM_GROWTH = 0.10  # in 5 min; ssp-service still grows 9% between minutes 5 and 10
 SHOW_DONE = 30 * MIN
 STATE_DIR = Path.home() / ".local/state/rollout"
+
+
+TOOLS = {
+    "sofka": lambda dep, dc: ["sofka", "--context", dc, "-n", "default", "pods", "--readonly"],
+    "k9s": lambda dep, dc: ["k9s", "--context", dc, "-n", "default", "-c", f"pods app={dep}", "--readonly", "--headless",
+                            "--logoless", "--crumbsless", "--splashless"],
+}
 
 
 def few(desired):
@@ -141,7 +155,7 @@ def parse_dc(items, pods, top, now):
         progress = next((c for c in st.get("conditions", []) if c["type"] == "Progressing"), {})
         mem_new = [m for n, m in memory if n.startswith(names[-1] + "-")]
         mem_old = [m for n, m in memory if old and n.startswith(old)]
-        limit = mib(container["resources"]["limits"]["memory"])
+        limit = container.get("resources", {}).get("limits", {}).get("memory")
         out[dep] = {
             "rs": names[-1],
             "tag": container["image"].rsplit(":", 1)[-1],
@@ -153,7 +167,7 @@ def parse_dc(items, pods, top, now):
             "failed": progress.get("reason") == "ProgressDeadlineExceeded",
             "mem": median(mem_new) if mem_new else None,
             "mem_old": median(mem_old) if mem_old else None,
-            "hot": sum(m > limit * MEM_LIMIT for m in mem_new),
+            "hot": sum(m > mib(limit) * MEM_LIMIT for m in mem_new) if limit else 0,
             # [pod, restart number, when, why] of the last restart of each new pod
             "deaths": [[pod, int(n), round(now - seconds(age)), ""] for pod, n, age in restarted if pod.startswith(new)],
         }
@@ -265,7 +279,8 @@ class Cluster:
             self.best, self.least, self.progress_at = r["avail"], r["old"], now
             self.soak_from = self.stable_at = self.mem_bad_since = None
             self.was_done, self.deaths, self.mem = False, {}, []
-            settled = first and done and now - (r["end"] or r["start"]) >= SOAK
+            # Its rollout ended before this board opened. Pods missing right now are churn, not that rollout.
+            settled = first and r["old"] == 0 and (r["end"] or done) and now - (r["end"] or r["start"]) >= SOAK
             self.phase = "idle" if settled else "rolling"
         self.base = self.base or r["mem_old"]
 
@@ -551,67 +566,116 @@ def quiet_line(board, dep, now):
     return line
 
 
-def draw(board, now, width, height):
+def draw(board, now, width, height, sel=None, peek=None, tool=False):
+    """(lines, rows, sel): the screen, what can be selected on it from top to bottom, and where the cursor ends up.
+
+    A row is (dep, dc) for a cluster and (dep, None) for a service that shows no clusters. peek is the service
+    whose clusters were asked for. With a tool open there is only room for the first line.
+    """
     wide = width >= 80
     deps = sorted(SHORT, key=lambda d: (not board.of(d, unseen=True), not board.of(d), not board.moving(d)))
     news = [d for d in deps if board.news(d, now)]
     quiet = [d for d in SHORT if d not in news]
-    lines = []
+    body = []  # one list per screen line, of (row or None, Text)
+
+    def plain(line):
+        body.append([(None, line)])
+
+    def clusters(dep):
+        for dc, c in sorted(board.clusters[dep].items(), key=lambda kv: severity(kv[1], now)):
+            body.append([((dep, dc), dc_line(dc, c, now, wide))])
+
+    def quiet_block(dep):
+        line = quiet_line(board, dep, now)
+        if dep != peek:
+            body.append([((dep, None), line)])
+            return
+        plain(Text(" ") + line)
+        clusters(dep)
 
     unseen = [(k, a) for k, a in board.alerts.items() if not a.acked]
     if unseen:
         (dep, _, dc, _), a = unseen[-1]
-        more = f"  (+{len(unseen) - 1})" if len(unseen) > 1 else ""
-        lines.append(Text(f"!! {SHORT[dep]} {dc}: {a.text}{more}".ljust(width), style="bold white on red"))
+        more = f"(+{len(unseen) - 1}) " if len(unseen) > 1 else ""
+        top = Text(f"!! {more}{SHORT[dep]} {dc}: {a.text}", style="bold white on red")
+        top.truncate(width - 4 * tool, overflow="ellipsis", pad=True)
+        plain(top.append("  ^]" if tool else ""))
 
-    clock = hhmm(board.checked) if board.checked else "--:--"
+    clock = "^] volver" if tool else hhmm(board.checked) if board.checked else "--:--"
     if not news:
         loading = any(not c.r and not c.error for dcs in board.clusters.values() for c in dcs.values())
         blind = any(c.error for dcs in board.clusters.values() for c in dcs.values()) or board.gh_error
         style, text = ("dim", "leyendo…") if loading else ("yellow", "sin rollouts, pero falta leer algo") if blind else (
             "green", "sin rollouts")
-        lines.append(pair(Text(f"ROLLOUTS  {text}", style=style), clock, width))
+        plain(pair(Text(f"ROLLOUTS  {text}", style=style), clock, width))
 
     for i, dep in enumerate(news):
+        dcs, gh = board.clusters[dep], board.gh.get(dep)
+        opened = wide or dep == (peek or news[0])  # a narrow pane opens up only one service
+        listed = opened and (dep == peek or board.moving(dep) or any(c.phase != "idle" for c in dcs.values()))
+        row = None if listed else (dep, None)
         style, text = verdict(board, dep, now)
         head = Text(f"{SHORT[dep]}  {text}", style=f"bold {style}")
-        lines.append(pair(head, clock, width) if i == 0 else head)
-        if i and not wide:
-            continue  # a narrow pane opens up only the worst service
-        dcs, gh = board.clusters[dep], board.gh.get(dep)
+        if i == 0:
+            head = pair(head, clock, width - bool(row and not tool))
+        body.append([(row, head)])
+        if not opened:
+            continue
         if gh:
             started = [c.r["start"] for c in dcs.values() if c.r]
             config = started and max(started) - gh["bump"] > 30 * MIN
-            lines.append(Text("cambio de configuración, sin build nueva" if config else gh["title"]))
+            plain(Text("cambio de configuración, sin build nueva" if config else gh["title"]))
             if gh["ci"]:
                 next_style = "red" if gh["ci"]["failed"] else "cyan"
-                lines.append(Text(f"siguiente: {ci_text(gh['ci'], now)}  {gh['ci']['title']}", style=next_style))
-        if not board.moving(dep) and all(c.phase == "idle" for c in dcs.values()):
+                plain(Text(f"siguiente: {ci_text(gh['ci'], now)}  {gh['ci']['title']}", style=next_style))
+        if not listed:
             continue  # only CI has news
         if wide:
-            lines.append(Text(f"{'':31}{'tiempo':>6}{'rein.':>6}{'OOM':>6}   memoria", style="dim"))
-        for dc, c in sorted(dcs.items(), key=lambda kv: severity(kv[1], now)):
-            lines.append(dc_line(dc, c, now, wide))
+            plain(Text(f"{'':32}{'tiempo':>6}{'rein.':>6}{'OOM':>6}   memoria", style="dim"))
+        clusters(dep)
         if not wide and not board.of(dep):
             restarts, ooms = sum(c.restarts() for c in dcs.values()), sum(len(c.ooms()) for c in dcs.values())
             unread = any(c.r and c.r["mem"] is None for c in dcs.values())
-            lines.append(Text(f"nuevos: {restarts} reinicios · {ooms} OOM · memoria {'sin leer' if unread else 'normal'}",
-                              style="dim"))
+            plain(Text(f"nuevos: {restarts} reinicios · {ooms} OOM · memoria {'sin leer' if unread else 'normal'}",
+                       style="dim"))
         if wide:
-            lines.append(Text(""))
+            plain(Text(""))
 
-    keys = Text("a visto · k k9s · o abrir PR · q salir", style="dim")
-    if news and not wide:
-        parts = [f"{SHORT[d]} {ago(now - board.gh[d]['bump'])} {ci_text(board.gh[d]['ci'], now)}".strip()
-                 for d in quiet if d in board.gh]
-        lines.append(Text(" · ".join(parts), style="dim"))
+    if tool:
+        lines, body = [body[0][0][1]], []
+    elif news and not wide:
+        if peek in quiet:
+            quiet_block(peek)
+        shared = []
+        for d in quiet:
+            if d != peek:
+                gh = board.gh.get(d)
+                text = f"{SHORT[d]} {ago(now - gh['bump'])} {ci_text(gh['ci'], now)}" if gh else SHORT[d]
+                blind = any(c.error for c in board.clusters[d].values())
+                shared.append(((d, None), Text(text.strip() + " ?" * blind, style="yellow" if blind else "dim")))
+        body.append(shared)
     else:
-        lines += [quiet_line(board, d, now) for d in quiet]
-    lines = lines[: height - 1] + [keys]
+        for d in quiet:
+            quiet_block(d)
+
+    rows = []
+    if not tool:
+        rows = [row for line in body for row, _ in line if row]
+        if sel not in rows:
+            sel = next((r for r in rows if sel and r[0] == sel[0]), rows[0] if rows else None)
+        room = max(1, height - 1)  # a 1-row pane keeps line 1, not the keys
+        at = next((i for i, line in enumerate(body) if sel and sel in [row for row, _ in line]), 0)
+        skip = max(0, at - room + 1)  # lines that scroll away under line 1, so the cursor is always on screen
+        body = body[: room] if not skip or room == 1 else body[:1] + body[skip + 1 : at + 1]
+        lines = [Text(" ·", style="dim").join((Text("▸" if row == sel else " ") + text) if row else text for row, text in line)
+                 for line in body]
+        keys = "↑↓ mover · → clusters · ⏎ sofka · k k9s · a visto · o abrir PR · q salir" if wide else (
+            "↑↓→ mover · ⏎ sofka · k k9s · a visto · o PR · q")
+        lines.append(Text(keys, style="dim"))
     for line in lines:
         line.no_wrap, line.overflow = True, "ellipsis"
         line.truncate(width, overflow="ellipsis")
-    return Group(*lines)
+    return lines, rows, sel
 
 
 def pair(left, right, width):
@@ -683,49 +747,148 @@ class Poller:
         return changed
 
 
-def on_key(key, board, now):
-    if key == "a":
-        board.ack()
-    deps = sorted(SHORT, key=lambda d: (not board.of(d, unseen=True), not board.of(d), not board.moving(d)))
-    dep = deps[0]
-    if key == "k":
-        dc = min(DCS, key=lambda dc: severity(board.clusters[dep][dc], now))
-        subprocess.Popen(["gtty-k9s", dc, dep], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if key == "o" and dep in board.gh:
-        gh = board.gh[dep]
-        subprocess.Popen(["open", gh["ci"]["url"] if gh["ci"] and gh["ci"]["failed"] else gh["url"]])
+class View(Widget):
+    def render(self):
+        return Text("\n").join(self.app.lay())
 
 
-def watch(board, poller, console):
-    fd = sys.stdin.fileno()
-    before = termios.tcgetattr(fd)
-    shown = None
-    try:
-        tty.setcbreak(fd)
-        with Live(console=console, screen=True, auto_refresh=False) as live:
-            while True:
-                now = time.time()
-                poller.start(now)
-                if poller.collect(now):
-                    for red, text in board.judge(now):
-                        notify(red, text)
-                        if red:
-                            console.bell()
-                live.update(draw(board, now, console.width, console.height), refresh=True)
-                name = title(board, now)
-                if name != shown:
-                    console.set_window_title(name)
-                    shown = name
-                if select.select([fd], [], [], 1)[0]:
-                    key = os.read(fd, 1).decode(errors="ignore")
-                    if key == "q":
-                        return
-                    on_key(key, board, now)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, before)
-        console.set_window_title("")
+class Rollout(App):
+    ENABLE_COMMAND_PALETTE = False
+    CSS = """
+    View { height: 1fr; text-wrap: nowrap; text-overflow: ellipsis; }
+    Terminal { height: 1fr; overflow: hidden hidden; scrollbar-gutter: auto; }
+    """
+    BINDINGS = [
+        ("up", "move(-1)"), ("down", "move(1)"), ("right", "peek"), ("left", "fold"), ("enter", "tool('sofka')"),
+        ("k", "tool('k9s')"), ("a", "ack"), ("o", "pr"), ("q,ctrl+c", "quit"),
+        Binding("ctrl+right_square_bracket", "leave", priority=True),
+    ]
+
+    def __init__(self, board, poller):
+        super().__init__(ansi_color=True)  # the colors of the terminal, not a theme
+        self.board, self.poller, self.view = board, poller, View()
+        self.sel, self.peek, self.rows = None, None, []
+        self.tool, self.typing, self.keyed, self.shown = None, None, 0, ""
+
+    def compose(self):
+        yield self.view
+
+    def on_mount(self):
+        self.set_interval(1, self.tick)
+        self.tick()
+
+    def lay(self):
+        lines, self.rows, sel = draw(self.board, time.time(), *self.size, self.sel, self.peek, bool(self.tool))
+        # Until everything was read once, the cursor stays on the first row unless it was moved.
+        loading = any(not c.r and not c.error for dcs in self.board.clusters.values() for c in dcs.values())
+        self.sel = None if loading and not self.keyed and not self.tool else sel
+        return lines
+
+    def show(self):
+        self.lay()
+        self.view.refresh()
+
+    def tick(self):
+        now = time.time()
+        self.poller.start(now)
+        if self.poller.collect(now):
+            before = set(self.board.alerts)
+            for red, text in self.board.judge(now):
+                notify(red, text)
+                if red:
+                    self.bell()
+            new = [(k[0], k[2]) for k in self.board.alerts if k not in before and k[2] in DCS]
+            if new and not self.tool and now - self.keyed > 5:
+                self.peek, self.sel = None, new[-1]
+        self.pane_title(title(self.board, now))
+        self.show()
+
+    def pane_title(self, name):
+        if name != self.shown and self._driver:
+            self._driver.write(f"\x1b]0;{name}\x07")
+            self.shown = name
+
+    def check_action(self, action, parameters):
+        return action == "leave" or not self.tool  # every other key belongs to the tool
+
+    def pressed(self):
+        self.keyed = time.time()
+        self.lay()  # the rows as they are now, and the cursor on one of them
+
+    def action_move(self, step):
+        self.pressed()
+        if self.rows:
+            self.sel = self.rows[max(0, min(len(self.rows) - 1, self.rows.index(self.sel) + step))]
+            if self.peek != self.sel[0]:
+                self.peek = None
+        self.show()
+
+    def action_peek(self):
+        self.pressed()
+        if self.sel and not self.sel[1]:
+            self.peek = self.sel[0]
+        self.show()
+
+    def action_fold(self):
+        self.pressed()
+        if self.sel and self.sel[1] and self.sel[0] == self.peek:
+            self.sel, self.peek = (self.peek, None), None
+        self.show()
+
+    def action_ack(self):
+        self.pressed()
+        self.board.ack()
+        self.show()
+
+    def action_pr(self):
+        self.pressed()
+        gh = self.sel and self.board.gh.get(self.sel[0])
+        if gh:
+            url = gh["ci"]["url"] if gh["ci"] and gh["ci"]["failed"] else gh["url"]
+            subprocess.Popen(["open", url])
+
+    async def action_tool(self, name):
+        self.pressed()
+        if not self.sel:
+            return
+        dep, dc = self.sel
+        dc = dc or min(DCS, key=lambda dc: severity(self.board.clusters[dep][dc], time.time()))
+        command = TOOLS[name](dep, dc)
+        if not shutil.which(command[0]):  # the widget would take the whole board down with it
+            return self.notify(f"{name} no está instalado")
+        self.tool = Terminal(command=command)
+        self.view.styles.height = 1
+        await self.mount(self.tool)
+        self.tool.focus()
+        if name == "sofka":
+            self.typing = self.set_interval(0.2, lambda: self.type_filter(dep))
+        self.show()
+
+    def type_filter(self, dep):
+        """sofka takes no filter on its command line: type it once its pod list is up."""
+        page = self.tool and self.tool.port.page  # a tick can still be queued when the tool closes
+        row = page and next((y for y in range(page.height) if "pods [" in page.get_line_text(y)), None)
+        if row is None:
+            return
+        self.typing.stop()
+        if row > 2 and self.tool.size.height < 20:
+            self.tool.port.input("\x05")  # ctrl-e hides its header
+        self.tool.port.input(f"/-l app={dep}\r")
+
+    async def action_leave(self):
+        if not self.tool:
+            return
+        tool, self.tool = self.tool, None
+        if self.typing:
+            self.typing.stop()
+        await tool.remove()  # which kills the child
+        self.view.styles.height = "1fr"
+        self.show()
+
+    async def on_terminal_process_exited(self, message):
+        if self.tool and message.exit_code:
+            self.notify(f"la herramienta salió con error {message.exit_code}")
+        await self.action_leave()
 
 
 def main():
@@ -735,19 +898,23 @@ def main():
     for f in STATE_DIR.glob("*.jsonl"):
         if time.time() - f.stat().st_mtime > 30 * 86400:
             f.unlink()
-    board, console = Board(), Console()
+    board = Board()
     poller = Poller(board)
+    code = 0
     if sys.argv[1:]:
         poller.start(time.time())
         while math.inf in poller.due.values():
             time.sleep(0.1)
             poller.collect(time.time())
-        now = time.time()
+        now, console = time.time(), Console()
         board.judge(now)
-        console.print(draw(board, now, console.width, 60))
+        console.print(Group(*draw(board, now, console.width, 60)[0]))
     else:
-        watch(board, poller, console)
-    os._exit(0)  # do not wait for kubectl calls still in flight
+        app = Rollout(board, poller)
+        app.run(mouse=False)  # the pane keeps its own selection and scroll
+        print("\x1b]0;\x07", end="", flush=True)  # the pane title back to its own
+        code = app.return_code or 0
+    os._exit(code)  # do not wait for kubectl calls still in flight
 
 
 if __name__ == "__main__":
