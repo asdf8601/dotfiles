@@ -18,13 +18,15 @@ hooks:  ## Use the repo's git hooks (gitleaks pre-commit)
 macos: hooks personal launchd  ## Install macos settings
 	stow -d macos/home/ -t $(HOME)/ .
 
-LAUNCHD_PLIST := com.asdf8601.dotfiles-maintenance.plist
+LAUNCHD_JOBS := com.asdf8601.dotfiles-maintenance com.asdf8601.takt-bar
 
 .PHONY: launchd
-launchd:  ## Install the monthly maintenance launchd job (copied, launchd ignores symlinked plists)
-	cp macos/launchd/$(LAUNCHD_PLIST) $(HOME)/Library/LaunchAgents/
-	launchctl bootout gui/$$(id -u)/$(basename $(LAUNCHD_PLIST)) 2>/dev/null || true
-	launchctl bootstrap gui/$$(id -u) $(HOME)/Library/LaunchAgents/$(LAUNCHD_PLIST)
+launchd:  ## Install the launchd jobs (copied, launchd ignores symlinked plists)
+	for job in $(LAUNCHD_JOBS); do \
+		cp macos/launchd/$$job.plist $(HOME)/Library/LaunchAgents/; \
+		launchctl bootout gui/$$(id -u)/$$job 2>/dev/null || true; \
+		launchctl bootstrap gui/$$(id -u) $(HOME)/Library/LaunchAgents/$$job.plist; \
+	done
 
 .PHONY: ubuntu
 ubuntu: hooks personal  ## Install ubuntu settings

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.asdf8601.takt-bar</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/mgreco/github.com/asdf8601/takt-bar/takt-bar</string>
+    </array>
+    <!-- "editar" runs gtty-nvim, which needs aerospace from Homebrew -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <!-- start at login; no KeepAlive, so "salir" in the panel really quits -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+</dict>
+</plist>
