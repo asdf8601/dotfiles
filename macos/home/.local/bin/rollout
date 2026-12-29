@@ -1,0 +1,754 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["rich>=14"]
+# ///
+"""Watch the rollouts of the adserving services in the 5 DCs. Read only.
+
+  rollout          the board, for a tmux or Rex pane
+  rollout --once   print it once and exit
+
+Pods ready is not enough: after its rollout each DC soaks for 10 min with no
+restarts, no OOM kills and flat memory before it counts as stable. It does not
+see 5xx or latency. It only watches while it is open.
+Readings taken during a rollout are kept in ~/.local/state/rollout, 30 days, to
+tune the thresholds below.
+"""
+
+import json
+import math
+import os
+import queue
+import re
+import select
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from statistics import median
+
+from rich.console import Console, Group
+from rich.live import Live
+from rich.text import Text
+
+# repo, CI workflow, deployment (also its deploy/<name> dir and app label), short name
+SERVICES = [
+    ("seedtag/ssp-service", "goci.yml", "ssp-service", "ssp"),
+    ("seedtag/buying-engine-service", "goci.yml", "buying-engine-service", "be"),
+    ("seedtag/adx-data", "header-bidding-service-cicd.yml", "header-bidding-pricing-service", "hbp"),
+    ("seedtag/adx-data", "ad-unit-kpi-service-cicd.yml", "ad-unit-kpi-service", "kpi"),
+]
+SHORT = {dep: short for _, _, dep, short in SERVICES}
+DCS = ["euw", "usc", "usw", "use", "ase"]
+APPS = f"app in ({','.join(SHORT)})"
+
+MIN = 60
+POLL_ACTIVE, POLL_IDLE = 15, 60
+WINDOW = 10 * MIN  # restarts and OOM kills are counted in any window this long
+SOAK, SOAK_MAX = 10 * MIN, 30 * MIN
+STALL_WARN, STALL_BAD = 5 * MIN, 10 * MIN
+SLOW = 30 * MIN
+BLIND = 2 * MIN
+OOMS = 2
+MEM_LIMIT = 0.85  # of the container limit
+MEM_RATIO = 2  # median of the new pods against the previous version in the same DC
+MEM_FOR = 3 * MIN
+MEM_GROWTH = 0.10  # in 5 min; ssp-service still grows 9% between minutes 5 and 10
+SHOW_DONE = 30 * MIN
+STATE_DIR = Path.home() / ".local/state/rollout"
+
+
+def few(desired):
+    """Pods that must misbehave before it is not just one flaky pod."""
+    return max(3, math.ceil(desired * 0.01))
+
+
+# --- reading
+
+
+def run(*cmd):
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+    if p.returncode:
+        raise RuntimeError((p.stderr.strip() or f"{cmd[0]} exit {p.returncode}").splitlines()[-1])
+    return p.stdout
+
+
+def epoch(iso):
+    return datetime.fromisoformat(iso).timestamp() if iso else None
+
+
+def build_id(tag):
+    m = re.search(r"build-(\d+)", tag or "")
+    return int(m[1]) if m else 0
+
+
+def mib(quantity):
+    n, unit = re.fullmatch(r"(\d+)(\w*)", quantity).groups()
+    return int(n) * {"Gi": 1024, "Mi": 1, "Ki": 1 / 1024}.get(unit, 1 / 1048576)
+
+
+def read_dc(dc):
+    kubectl = ["kubectl", "--context", dc, "-n", "default", "--request-timeout=20s"]
+    with ThreadPoolExecutor(3) as ex:
+        objs = ex.submit(run, *kubectl, "get", "deploy,rs", "-l", APPS, "-o", "json")
+        pods = ex.submit(run, *kubectl, "get", "pods", "-l", APPS, "--no-headers", "--chunk-size=0")
+        top = ex.submit(run, *kubectl, "top", "pods", "-l", APPS, "--no-headers")
+    # Without memory the DC is still worth showing, but it never counts as stable.
+    top = "" if top.exception() else top.result()
+    reading = parse_dc(json.loads(objs.result())["items"], pods.result(), top, time.time())
+    # The table does not say why a container died, and asking for whole pods is slow.
+    recent = sorted((d for r in reading.values() for d in r["deaths"] if time.time() - d[2] < 60 * MIN), key=lambda d: -d[2])
+    if recent := {d[0]: d for d in recent[:20]}:
+        why = "custom-columns=N:.metadata.name,R:.status.containerStatuses[*].lastState.terminated.reason"
+        out = run(*kubectl, "get", "pods", *recent, "--ignore-not-found", "--no-headers", "-o", why)
+        for name, reason in (line.split() for line in out.splitlines()):
+            recent[name][3] = reason
+    return reading
+
+
+def seconds(age):
+    """kubectl's 5m12s, 3h4m or 2d3h."""
+    return sum(int(n) * {"s": 1, "m": 60, "h": 3600, "d": 86400, "y": 31536000}[u] for n, u in re.findall(r"(\d+)([smhdy])", age))
+
+
+def parse_dc(items, pods, top, now):
+    """One flat reading per deployment; only the pods of its newest ReplicaSet count as new."""
+
+    def replica_sets(name):
+        own = [i for i in items if i["kind"] == "ReplicaSet" and i["metadata"]["ownerReferences"][0]["name"] == name]
+        return sorted(own, key=lambda i: int(i["metadata"]["annotations"]["deployment.kubernetes.io/revision"]))
+
+    deployments = {i["metadata"]["name"]: i for i in items if i["kind"] == "Deployment"}
+    # NAME READY STATUS RESTARTS AGE, where RESTARTS is "0" or "3 (5m12s ago)"
+    restarted = re.findall(r"^(\S+)\s+\S+\s+\S+\s+([1-9]\d*) \((\w+) ago\)", pods, re.M)
+    memory = [(f[0], mib(f[2])) for f in (line.split() for line in top.splitlines())]
+    out = {}
+    for dep in SHORT:
+        d, sets = deployments.get(dep), replica_sets(dep)
+        if not d or not sets:
+            continue
+        st, container = d["status"], d["spec"]["template"]["spec"]["containers"][0]
+        names = [s["metadata"]["name"] for s in sets]
+        telemetry = [s["metadata"]["name"] for s in replica_sets(dep + "-telemetry")]
+        new = tuple(n + "-" for n in names[-1:] + telemetry[-1:])
+        old = tuple(n + "-" for n in names[:-1])
+        progress = next((c for c in st.get("conditions", []) if c["type"] == "Progressing"), {})
+        mem_new = [m for n, m in memory if n.startswith(names[-1] + "-")]
+        mem_old = [m for n, m in memory if old and n.startswith(old)]
+        limit = mib(container["resources"]["limits"]["memory"])
+        out[dep] = {
+            "rs": names[-1],
+            "tag": container["image"].rsplit(":", 1)[-1],
+            "desired": d["spec"]["replicas"],
+            "avail": sets[-1]["status"].get("availableReplicas", 0),
+            "old": st.get("replicas", 0) - st.get("updatedReplicas", 0),
+            "start": epoch(sets[-1]["metadata"]["creationTimestamp"]),
+            "end": epoch(progress["lastUpdateTime"]) if progress.get("reason") == "NewReplicaSetAvailable" else None,
+            "failed": progress.get("reason") == "ProgressDeadlineExceeded",
+            "mem": median(mem_new) if mem_new else None,
+            "mem_old": median(mem_old) if mem_old else None,
+            "hot": sum(m > limit * MEM_LIMIT for m in mem_new),
+            # [pod, restart number, when, why] of the last restart of each new pod
+            "deaths": [[pod, int(n), round(now - seconds(age)), ""] for pod, n, age in restarted if pod.startswith(new)],
+        }
+    return out
+
+
+FAILED = ("failure", "timed_out", "startup_failure")
+
+
+def read_gh(service):
+    repo, workflow, dep, _ = service
+    runs = json.loads(
+        run("gh", "api", f"repos/{repo}/actions/workflows/{workflow}/runs?branch=main&per_page=20", "--jq",
+            "[.workflow_runs[] | {id, sha: .head_sha, conclusion, created: .created_at, url: .html_url,"
+            ' title: (.head_commit.message | split("\\n")[0])}]')
+    )
+    bumps = json.loads(
+        run("gh", "api", f"repos/{repo}/commits?sha=main&path=deploy/{dep}/kustomization.yml&per_page=5", "--jq",
+            '[.[] | {date: .commit.author.date, title: (.commit.message | split("\\n")[0])}]')
+    )
+    release = parse_gh(repo, dep, runs, bumps)
+    if release["ci"] and release["ci"]["failed"]:
+        jobs = json.loads(run("gh", "api", f"repos/{repo}/actions/runs/{release['ci']['id']}/jobs", "--jq",
+                              "[.jobs[] | {name, conclusion}]"))
+        release["ci"]["job"] = next((j["name"] for j in jobs if j["conclusion"] in FAILED), "")
+    return release
+
+
+def parse_gh(repo, dep, runs, bumps):
+    """The release is the newest image bump; build-<id> names the CI run that built it.
+
+    Its merges are the runs since the previous bump, failed ones included, since
+    their code ships in this build. A newer run in progress is the next build, and
+    a newer failed one means nothing rolls out. A newer successful run without a
+    bump released nothing.
+    """
+    bumps = [b for b in bumps if b["title"].startswith("release: bump new image version to build-")]
+    if not bumps:
+        raise RuntimeError(f"no image bump in deploy/{dep}")
+    current = build_id(bumps[0]["title"])
+    previous = build_id(bumps[1]["title"]) if len(bumps) > 1 else 0
+
+    def headline(after, upto):
+        merges = [r for r in runs if after < r["id"] <= upto]
+        own = [r for r in merges if not foreign(r["title"], dep)] or merges
+        if not own:
+            return "", f"https://github.com/{repo}/actions/runs/{upto}"
+        pr = re.search(r"\(#(\d+)\)$", own[0]["title"])
+        path = f"pull/{pr[1]}" if pr else f"commit/{own[0]['sha']}"
+        more = f"  +{len(merges) - 1}" if len(merges) > 1 else ""
+        return own[0]["title"] + more, f"https://github.com/{repo}/{path}"
+
+    title, url = headline(previous, current)
+    newer = next((r for r in runs if r["id"] > current and (not r["conclusion"] or r["conclusion"] in FAILED)), None)
+    ci = newer and {
+        "id": newer["id"],
+        "created": epoch(newer["created"]),
+        "url": newer["url"],
+        "failed": newer["conclusion"] in FAILED,
+        "title": headline(current, newer["id"])[0],
+        "job": "",
+    }
+    return {"tag": f"build-{current}", "bump": epoch(bumps[0]["date"]), "title": title, "url": url, "ci": ci}
+
+
+def foreign(title, dep):
+    """A merge whose [scope] tags all name another service of the monorepo."""
+    scopes = [s.lower().replace(" ", "-") for s in re.findall(r"\[([^\]]+)\]", title)]
+    scopes = [s for s in scopes if not re.fullmatch(r"[a-z]+-\d+", s)]
+    return bool(scopes) and all(s != "shared" and not dep.startswith(s) for s in scopes)
+
+
+# --- judging
+
+
+@dataclass
+class Cluster:
+    """What is known about one service in one DC, and since when."""
+
+    r: dict = None
+    read_at: float = 0
+    error: str = ""
+    error_since: float = None
+    phase: str = "idle"  # idle, waiting, rolling, soak, stable
+    waiting_since: float = None
+    base: float = None  # memory of the previous version
+    best: int = 0
+    least: int = 0
+    progress_at: float = 0
+    soak_from: float = None
+    was_done: bool = False
+    stable_at: float = None
+    deaths: dict = field(default_factory=dict)  # (pod, restart number): (when, why)
+    mem: list = field(default_factory=list)
+    mem_bad_since: float = None
+
+    def fail(self, error, now):
+        self.error = error
+        self.error_since = self.error_since or now
+
+    def update(self, r, target, target_since, now):
+        self.error, self.error_since = "", None
+        previous, self.r, self.read_at = self.r, r, now
+        first = previous is None
+        done = r["old"] == 0 and r["avail"] >= 0.9 * r["desired"]
+
+        if first or r["rs"] != previous["rs"]:
+            self.base = r["mem_old"] or (previous and previous["mem"])
+            self.best, self.least, self.progress_at = r["avail"], r["old"], now
+            self.soak_from = self.stable_at = self.mem_bad_since = None
+            self.was_done, self.deaths, self.mem = False, {}, []
+            settled = first and done and now - (r["end"] or r["start"]) >= SOAK
+            self.phase = "idle" if settled else "rolling"
+        self.base = self.base or r["mem_old"]
+
+        if build_id(r["tag"]) < build_id(target):
+            self.waiting_since = self.waiting_since or target_since or now
+            self.phase = "waiting"
+            return
+        if self.phase == "waiting":  # the target went back to what already runs here
+            self.phase = "idle"
+        self.waiting_since = None
+        if self.phase in ("idle", "stable"):
+            return
+
+        for pod, n, when, why in r["deaths"]:
+            if when >= r["start"]:
+                seen = self.deaths.get((pod, n), (when, ""))
+                self.deaths[pod, n] = (seen[0], why or seen[1])
+        if r["mem"]:
+            self.mem = [(t, m) for t, m in self.mem if now - t <= 8 * MIN] + [(now, r["mem"])]
+        high = r["hot"] >= few(r["desired"]) or (self.base and r["mem"] and r["mem"] >= MEM_RATIO * self.base)
+        self.mem_bad_since = (self.mem_bad_since or now) if high else None
+
+        if not done:
+            self.phase, self.soak_from = "rolling", None
+            if r["avail"] > self.best or r["old"] < self.least:
+                self.progress_at = now
+            self.best, self.least = max(self.best, r["avail"]), min(self.least, r["old"])
+            return
+        if self.soak_from is None:
+            # A DC that lost pods after it was done starts its soak again.
+            self.soak_from = r["end"] if r["end"] and r["end"] >= r["start"] and not self.was_done else now
+        self.phase, self.was_done = "soak", True
+        if now - self.soak_from >= SOAK and self.flat(now) and not self.mem_bad_since:
+            self.phase, self.stable_at = "stable", now
+
+    def flat(self, now):
+        """Unknown (no sample from about 5 min ago) is not flat."""
+        before = [m for t, m in self.mem if now - t >= 4.5 * MIN]
+        return bool(before) and self.r["mem"] is not None and self.r["mem"] <= before[-1] * (1 + MEM_GROWTH)
+
+    def ooms(self):
+        return [when for when, why in self.deaths.values() if "OOMKilled" in why]
+
+    def restarts(self):
+        return sum(dict(sorted(self.deaths)).values())  # the highest number of each pod
+
+    def problems(self, now):
+        """(is red, rule, text, short text) for everything wrong right now, worst first."""
+        out, r = [], self.r
+        if self.phase in ("rolling", "soak", "stable"):
+            ooms, need = sorted(self.ooms()), few(r["desired"])
+            if any(b - a <= WINDOW for a, b in zip(ooms, ooms[OOMS - 1 :])):
+                out.append((True, "oom", f"{len(ooms)} OOM en pods nuevos desde {hhmm(ooms[0])}", f"{len(ooms)} OOM"))
+            deaths = sorted((when, pod) for (pod, _), (when, _) in self.deaths.items())
+            if not out and any(len({p for u, p in deaths if t <= u <= t + WINDOW}) >= need for t, _ in deaths):
+                pods = len({p for _, p in deaths})
+                text = f"{pods} pods nuevos reiniciados desde {hhmm(deaths[0][0])}"
+                out.append((True, "restarts", text, f"{self.restarts()} reinicios"))
+            if self.mem_bad_since and self.read_at - self.mem_bad_since >= MEM_FOR:
+                text = f"{r['hot']} pods cerca de su límite de memoria" if r["hot"] >= need else f"memoria {memory(self)}"
+                out.append((True, "mem", text, f"mem {size(r['mem'])}"))
+        if self.phase == "rolling":
+            stalled = self.read_at - self.progress_at
+            if r["failed"] or stalled >= STALL_BAD:
+                out.append((True, "stuck", f"atascado, no avanza desde {hhmm(self.progress_at)}", f"atascado {ago(stalled)}"))
+            elif stalled >= STALL_WARN:
+                out.append((False, "stuck", f"no avanza desde {hhmm(self.progress_at)}", f"parado {ago(stalled)}"))
+            elif now - r["start"] >= SLOW:
+                out.append((False, "slow", "lento, pero avanza", "lento"))
+        if self.phase == "waiting":
+            late = self.read_at - self.waiting_since
+            if late >= STALL_WARN:
+                out.append((late >= STALL_BAD, "late", f"sin empezar desde {hhmm(self.waiting_since)}", "sin empezar"))
+        if self.phase == "soak" and now - self.soak_from >= SOAK_MAX:
+            out.append((False, "grow", *(("memoria sin leer", "mem ?") if r["mem"] is None else ("la memoria sigue subiendo", "mem subiendo"))))
+        if self.error_since and now - self.error_since >= BLIND:
+            text = f"sin lectura {ago(now - self.error_since)}"
+            out.append((False, "blind", text, text))
+        return sorted(out, key=lambda p: not p[0])
+
+
+@dataclass
+class Alert:
+    text: str
+    at: float
+    acked: bool = False
+
+
+class Board:
+    def __init__(self):
+        self.clusters = {dep: {dc: Cluster() for dc in DCS} for dep in SHORT}
+        self.gh = {}
+        self.gh_error = {}  # dep: (since, text)
+        self.alerts = {}  # (dep, version or CI run, dc, rule): Alert. They stay after the problem goes.
+        self.announced = {}  # dep: version already announced as stable
+        self.checked = None
+
+    def target(self, dep):
+        tags = [c.r["tag"] for c in self.clusters[dep].values() if c.r]
+        if dep in self.gh:
+            tags.append(self.gh[dep]["tag"])
+        return max(tags, key=build_id, default="")
+
+    def on_dc(self, dc, reading, error, now):
+        for dep, dcs in self.clusters.items():
+            if error or dep not in reading:
+                dcs[dc].fail(error or "no existe el deployment", now)
+                continue
+            gh = self.gh.get(dep)
+            target = max(self.target(dep), reading[dep]["tag"], key=build_id)
+            since = gh["bump"] if gh and gh["tag"] == target else None
+            dcs[dc].update(reading[dep], target, since, now)
+        if not error:
+            self.checked = now
+
+    def on_gh(self, dep, release, error, now):
+        if error:
+            self.gh_error[dep] = (self.gh_error.get(dep, (now,))[0], error)
+        else:
+            self.gh_error.pop(dep, None)
+            self.gh[dep] = release
+
+    def judge(self, now):
+        """Records new alerts and returns the events worth a notification: (is red, text)."""
+        events = []
+
+        def alert(key, text, at=now):
+            if key not in self.alerts:
+                events.append((True, f"{SHORT[key[0]]} {key[2]}: {text}"))
+                self.alerts[key] = Alert(text, at)
+            self.alerts[key].text = text
+
+        for dep, dcs in self.clusters.items():
+            target, gh = self.target(dep), self.gh.get(dep)
+            ci = gh and gh["ci"]
+            for dc, c in dcs.items():
+                if not c.r:
+                    continue
+                version = target if c.phase == "waiting" else c.r["rs"]
+                for red, rule, text, _ in c.problems(now):
+                    if red:
+                        alert((dep, version, dc, rule), text)
+            # An old CI failure is shown on the service row, not shouted at every start.
+            if ci and ci["failed"] and now - ci["created"] < 2 * 60 * MIN:
+                alert((dep, ci["id"], "CI", "ci"), f"falla {ci['job'] or 'el build'}, no sale nada", ci["created"])
+            live = {target, ci and ci["id"]} | {c.r["rs"] for c in dcs.values() if c.r}
+            self.alerts = {k: a for k, a in self.alerts.items() if k[0] != dep or k[1] in live}
+
+            if self.stable(dep) and self.announced.get(dep) != target:
+                self.announced[dep] = target
+                bad = self.of(dep)
+                events.append((False, f"{SHORT[dep]} " + ("terminado con avisos" if bad else "estable, puedes mergear")))
+        return events
+
+    def of(self, dep, unseen=False):
+        return [(k, a) for k, a in self.alerts.items() if k[0] == dep and not (unseen and a.acked)]
+
+    def moving(self, dep):
+        return any(c.phase in ("waiting", "rolling", "soak") for c in self.clusters[dep].values())
+
+    def stable(self, dep):
+        """Every DC verified, seen from this board and with a fresh reading."""
+        dcs = self.clusters[dep].values()
+        return any(c.phase == "stable" for c in dcs) and all(
+            c.phase in ("stable", "idle") and c.r and not c.error for c in dcs
+        )
+
+    def warnings(self, dep, now):
+        return [p for c in self.clusters[dep].values() for p in c.problems(now) if not p[0]]
+
+    def news(self, dep, now):
+        """Whether the service deserves more than one line."""
+        done = [c.stable_at for c in self.clusters[dep].values() if c.phase == "stable"]
+        return self.moving(dep) or bool(self.of(dep, unseen=True)) or bool(done and now - max(done) < SHOW_DONE)
+
+    def ack(self):
+        for a in self.alerts.values():
+            a.acked = True
+
+
+# --- drawing
+
+
+def hhmm(t):
+    return datetime.fromtimestamp(t).strftime("%H:%M")
+
+
+def ago(seconds):
+    m = int(max(0, seconds) // 60)
+    return f"{m}m" if m < 60 else f"{m // 60}h" if m < 1440 else f"{m // 1440}d"
+
+
+def size(m):
+    return "?" if m is None else f"{m / 1024:.1f}G" if m >= 1000 else f"{m:.0f}M"
+
+
+def memory(c):
+    return size(c.r["mem"]) + (f" (antes {size(c.base)})" if c.base else "")
+
+
+def bar(fraction):
+    full = min(10, int(fraction * 10))
+    return "━" * full + "─" * (10 - full)
+
+
+def dc_line(dc, c, now, wide):
+    if not c.r:
+        return Text(f"{dc} {c.error or 'leyendo…'}", style="yellow" if c.error else "dim")
+    problems, r = c.problems(now), c.r
+    style = "red" if problems and problems[0][0] else "yellow" if problems else ""
+    line = Text(f"{dc} ", style=style)
+    if c.phase == "waiting":
+        line.append(f"{'─' * 10} esperando {ago(now - c.waiting_since)}".ljust(27))
+    elif c.phase == "rolling":
+        fraction = min(1, r["avail"] / r["desired"]) if r["desired"] else 1
+        count = f"{r['avail']}/{r['desired']}"
+        line.append(f"{bar(fraction)} {int(fraction * 100):>3}% {count:>9}".ljust(27))
+    elif c.phase == "soak":
+        soaked = now - c.soak_from
+        line.append(f"{bar(1)} reposo {f'{int(soaked // MIN)}/{SOAK // MIN}m' if soaked < SOAK else ago(soaked)}".ljust(27))
+    else:
+        line.append(f"{bar(1)} estable".ljust(27), style=style or "green")
+    if wide and c.phase != "waiting":
+        line.append(f"{ago((r['end'] or now) - r['start']):>6} {c.restarts():>5} {len(c.ooms()):>5}   {memory(c):<21} ")
+    if problems:
+        line.append(problems[0][2 if wide else 3])
+    elif c.phase == "soak" and now - c.soak_from >= SOAK:
+        line.append("mem ?" if r["mem"] is None else "mem subiendo", style="dim")
+    elif not wide and c.deaths:
+        line.append(f"{c.restarts()} reinicios" + (f", {len(c.ooms())} OOM" if c.ooms() else ""))
+    return line
+
+
+def severity(c, now):
+    problems = c.problems(now) if c.r else []
+    order = {"waiting": 2, "rolling": 2, "soak": 3, "stable": 4, "idle": 5}
+    return 0 if problems and problems[0][0] else 1 if problems or not c.r else order[c.phase]
+
+
+def verdict(board, dep, now):
+    """(style, headline) of a service with news."""
+    dcs, bad = board.clusters[dep], board.of(dep)
+    started = [c.r["start"] for c in dcs.values() if c.r and c.phase in ("rolling", "soak")]
+    clock = f" · {ago(now - min(started))}" if started else ""
+    done = sum(c.phase in ("soak", "stable", "idle") for c in dcs.values())
+    if board.stable(dep):
+        return ("yellow", "TERMINADO CON AVISOS") if bad else ("green", "ESTABLE · puedes mergear la siguiente")
+    if not board.moving(dep):
+        return "red", "CI FALLA" if any(k[3] == "ci" for k, _ in bad) else "CON AVISOS"
+    what = f"RODANDO {done}/{len(dcs)}" if done < len(dcs) else "EN REPOSO"
+    red_dcs = sorted({k[2] for k, _ in bad})
+    if red_dcs:
+        return "red", f"{what}{clock} · MAL en {', '.join(red_dcs)}"
+    if board.warnings(dep, now):
+        return "yellow", f"{what}{clock} · atento"
+    return "", f"{what}{clock} · bien"
+
+
+def ci_text(ci, now):
+    if not ci:
+        return ""
+    return "✗ CI" if ci["failed"] else f"CI {ago(now - ci['created'])}"
+
+
+def quiet_line(board, dep, now):
+    """What is live, since when, and anything that is off."""
+    gh, dcs = board.gh.get(dep), board.clusters[dep]
+    line = Text(f"{SHORT[dep]:<4} ")
+    if gh:
+        line.append(f"{ago(now - gh['bump']):<4} ")
+    ci = ci_text(gh and gh["ci"], now)
+    if ci:
+        line.append(ci + "  ", style="red" if gh["ci"]["failed"] else "cyan")
+    blind = [dc for dc, c in dcs.items() if c.error]
+    if blind:
+        line.append(f"sin lectura: {' '.join(blind)}  ", style="yellow")
+    if dep in board.gh_error:
+        line.append("GitHub no responde  ", style="yellow")
+    elif gh:
+        line.append(gh["title"], style="dim")
+    elif not blind:
+        line.append("leyendo…", style="dim")
+    return line
+
+
+def draw(board, now, width, height):
+    wide = width >= 80
+    deps = sorted(SHORT, key=lambda d: (not board.of(d, unseen=True), not board.of(d), not board.moving(d)))
+    news = [d for d in deps if board.news(d, now)]
+    quiet = [d for d in SHORT if d not in news]
+    lines = []
+
+    unseen = [(k, a) for k, a in board.alerts.items() if not a.acked]
+    if unseen:
+        (dep, _, dc, _), a = unseen[-1]
+        more = f"  (+{len(unseen) - 1})" if len(unseen) > 1 else ""
+        lines.append(Text(f"!! {SHORT[dep]} {dc}: {a.text}{more}".ljust(width), style="bold white on red"))
+
+    clock = hhmm(board.checked) if board.checked else "--:--"
+    if not news:
+        loading = any(not c.r and not c.error for dcs in board.clusters.values() for c in dcs.values())
+        blind = any(c.error for dcs in board.clusters.values() for c in dcs.values()) or board.gh_error
+        style, text = ("dim", "leyendo…") if loading else ("yellow", "sin rollouts, pero falta leer algo") if blind else (
+            "green", "sin rollouts")
+        lines.append(pair(Text(f"ROLLOUTS  {text}", style=style), clock, width))
+
+    for i, dep in enumerate(news):
+        style, text = verdict(board, dep, now)
+        head = Text(f"{SHORT[dep]}  {text}", style=f"bold {style}")
+        lines.append(pair(head, clock, width) if i == 0 else head)
+        if i and not wide:
+            continue  # a narrow pane opens up only the worst service
+        dcs, gh = board.clusters[dep], board.gh.get(dep)
+        if gh:
+            started = [c.r["start"] for c in dcs.values() if c.r]
+            config = started and max(started) - gh["bump"] > 30 * MIN
+            lines.append(Text("cambio de configuración, sin build nueva" if config else gh["title"]))
+            if gh["ci"]:
+                next_style = "red" if gh["ci"]["failed"] else "cyan"
+                lines.append(Text(f"siguiente: {ci_text(gh['ci'], now)}  {gh['ci']['title']}", style=next_style))
+        if not board.moving(dep) and all(c.phase == "idle" for c in dcs.values()):
+            continue  # only CI has news
+        if wide:
+            lines.append(Text(f"{'':31}{'tiempo':>6}{'rein.':>6}{'OOM':>6}   memoria", style="dim"))
+        for dc, c in sorted(dcs.items(), key=lambda kv: severity(kv[1], now)):
+            lines.append(dc_line(dc, c, now, wide))
+        if not wide and not board.of(dep):
+            restarts, ooms = sum(c.restarts() for c in dcs.values()), sum(len(c.ooms()) for c in dcs.values())
+            unread = any(c.r and c.r["mem"] is None for c in dcs.values())
+            lines.append(Text(f"nuevos: {restarts} reinicios · {ooms} OOM · memoria {'sin leer' if unread else 'normal'}",
+                              style="dim"))
+        if wide:
+            lines.append(Text(""))
+
+    keys = Text("a visto · k k9s · o abrir PR · q salir", style="dim")
+    if news and not wide:
+        parts = [f"{SHORT[d]} {ago(now - board.gh[d]['bump'])} {ci_text(board.gh[d]['ci'], now)}".strip()
+                 for d in quiet if d in board.gh]
+        lines.append(Text(" · ".join(parts), style="dim"))
+    else:
+        lines += [quiet_line(board, d, now) for d in quiet]
+    lines = lines[: height - 1] + [keys]
+    for line in lines:
+        line.no_wrap, line.overflow = True, "ellipsis"
+        line.truncate(width, overflow="ellipsis")
+    return Group(*lines)
+
+
+def pair(left, right, width):
+    left.truncate(width - len(right) - 1, overflow="ellipsis")
+    return left + Text(right.rjust(width - left.cell_len), style="dim")
+
+
+def title(board, now):
+    unseen = [k for k, a in board.alerts.items() if not a.acked]
+    if unseen:
+        return f"!! {SHORT[unseen[-1][0]]} {unseen[-1][2]}"
+    for dep in SHORT:
+        if board.moving(dep):
+            dcs = board.clusters[dep]
+            started = [c.r["start"] for c in dcs.values() if c.r and c.phase in ("rolling", "soak")]
+            done = sum(c.phase in ("soak", "stable", "idle") for c in dcs.values())
+            mark = "? " if board.warnings(dep, now) else ""
+            return f"{mark}{SHORT[dep]} {done}/{len(dcs)}" + (f" {ago(now - min(started))}" if started else "")
+    done = [d for d in SHORT if board.stable(d) and board.news(d, now)]
+    return f"{SHORT[done[0]]} {'con avisos' if board.of(done[0]) else 'ok'}" if done else "rollout"
+
+
+# --- running
+
+
+def notify(red, text):
+    env = os.environ | {"NOTI_NSUSER_SOUNDNAME": "Basso" if red else "none"}
+    subprocess.Popen(["noti", "-t", "Rollout", "-m", text], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def save(dc, reading, now):
+    with open(STATE_DIR / f"{datetime.fromtimestamp(now):%Y-%m-%d}.jsonl", "a") as f:
+        f.write(json.dumps({"t": round(now), "dc": dc, "read": reading}, separators=(",", ":")) + "\n")
+
+
+class Poller:
+    """One daemon thread per query, so a hung cluster never blocks the screen."""
+
+    def __init__(self, board):
+        self.board, self.results = board, queue.Queue()
+        self.due = {("dc", dc): 0 for dc in DCS} | {("gh", s): 0 for s in SERVICES}
+
+    def start(self, now):
+        for source, due in self.due.items():
+            if now >= due:
+                self.due[source] = math.inf  # until the answer arrives
+                threading.Thread(target=self.query, args=(source,), daemon=True).start()
+
+    def query(self, source):
+        kind, what = source
+        try:
+            self.results.put((source, read_dc(what) if kind == "dc" else read_gh(what), ""))
+        except Exception as e:
+            self.results.put((source, None, str(e) or type(e).__name__))
+
+    def collect(self, now):
+        changed = False
+        while not self.results.empty():
+            (kind, what), data, error = source_result = self.results.get()
+            if kind == "gh":
+                self.board.on_gh(what[2], data, error, now)
+            else:
+                self.board.on_dc(what, data, error, now)
+            moving = any(self.board.moving(d) for d in SHORT)
+            if kind == "dc" and data and moving:
+                save(what, data, now)
+            self.due[source_result[0]] = now + (POLL_ACTIVE if kind == "dc" and moving else POLL_IDLE)
+            changed = True
+        return changed
+
+
+def on_key(key, board, now):
+    if key == "a":
+        board.ack()
+    deps = sorted(SHORT, key=lambda d: (not board.of(d, unseen=True), not board.of(d), not board.moving(d)))
+    dep = deps[0]
+    if key == "k":
+        dc = min(DCS, key=lambda dc: severity(board.clusters[dep][dc], now))
+        subprocess.Popen(["gtty-k9s", dc, dep], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if key == "o" and dep in board.gh:
+        gh = board.gh[dep]
+        subprocess.Popen(["open", gh["ci"]["url"] if gh["ci"] and gh["ci"]["failed"] else gh["url"]])
+
+
+def watch(board, poller, console):
+    fd = sys.stdin.fileno()
+    before = termios.tcgetattr(fd)
+    shown = None
+    try:
+        tty.setcbreak(fd)
+        with Live(console=console, screen=True, auto_refresh=False) as live:
+            while True:
+                now = time.time()
+                poller.start(now)
+                if poller.collect(now):
+                    for red, text in board.judge(now):
+                        notify(red, text)
+                        if red:
+                            console.bell()
+                live.update(draw(board, now, console.width, console.height), refresh=True)
+                name = title(board, now)
+                if name != shown:
+                    console.set_window_title(name)
+                    shown = name
+                if select.select([fd], [], [], 1)[0]:
+                    key = os.read(fd, 1).decode(errors="ignore")
+                    if key == "q":
+                        return
+                    on_key(key, board, now)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, before)
+        console.set_window_title("")
+
+
+def main():
+    if sys.argv[1:] not in ([], ["--once"]):
+        sys.exit(__doc__)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    for f in STATE_DIR.glob("*.jsonl"):
+        if time.time() - f.stat().st_mtime > 30 * 86400:
+            f.unlink()
+    board, console = Board(), Console()
+    poller = Poller(board)
+    if sys.argv[1:]:
+        poller.start(time.time())
+        while math.inf in poller.due.values():
+            time.sleep(0.1)
+            poller.collect(time.time())
+        now = time.time()
+        board.judge(now)
+        console.print(draw(board, now, console.width, 60))
+    else:
+        watch(board, poller, console)
+    os._exit(0)  # do not wait for kubectl calls still in flight
+
+
+if __name__ == "__main__":
+    main()
