@@ -9,8 +9,8 @@
   rollout --once   print it once and exit
 
 Keys: j and k move, l shows the clusters of a service and h folds it (the arrows
-work too), gg and G go to the first and last row, a marks the alerts as seen, o
-opens the PR (the CI run when CI failed), q quits.
+work too), gg and G go to the first and last row, r reads everything again now,
+a marks the alerts as seen, o opens the PR (the CI run when CI failed), q quits.
 Enter opens sofka and 9 opens k9s inside the pane, read only, on the selected
 cluster or the worst one of a service. ctrl+] comes back to the board; a red
 alert meanwhile shows on the top row.
@@ -378,6 +378,7 @@ class Board:
         self.alerts = {}  # (dep, version or CI run, dc, rule): Alert. They stay after the problem goes.
         self.announced = {}  # dep: version already announced as stable
         self.checked = None
+        self.reloading = False  # asked for with r, and not all the answers are here yet
 
     def target(self, dep):
         tags = [c.r["tag"] for c in self.clusters[dep].values() if c.r]
@@ -602,7 +603,7 @@ def draw(board, now, width, height, sel=None, peek=None, tool=False):
         top.truncate(width - 4 * tool, overflow="ellipsis", pad=True)
         plain(top.append("  ^]" if tool else ""))
 
-    clock = "^] volver" if tool else hhmm(board.checked) if board.checked else "--:--"
+    clock = "^] volver" if tool else "leyendo…" if board.reloading else hhmm(board.checked) if board.checked else "--:--"
     if not news:
         loading = any(not c.r and not c.error for dcs in board.clusters.values() for c in dcs.values())
         blind = any(c.error for dcs in board.clusters.values() for c in dcs.values()) or board.gh_error
@@ -670,8 +671,8 @@ def draw(board, now, width, height, sel=None, peek=None, tool=False):
         body = body[: room] if not skip or room == 1 else body[:1] + body[skip + 1 : at + 1]
         lines = [Text(" ·", style="dim").join((Text("▸" if row == sel else " ") + text) if row else text for row, text in line)
                  for line in body]
-        keys = "jk mover · l/h clusters · ⏎ sofka · 9 k9s · a visto · o abrir PR · q salir" if wide else (
-            "hjkl mover · ⏎ sofka · 9 k9s · a visto · o PR · q")
+        keys = "jk mover · l/h clusters · ⏎ sofka · 9 k9s · r recargar · a visto · o abrir PR · q salir" if wide else (
+            "⏎ sofka · 9 k9s · r recargar · a visto · o PR · q")
         lines.append(Text(keys, style="dim"))
     for line in lines:
         line.no_wrap, line.overflow = True, "ellipsis"
@@ -725,6 +726,11 @@ class Poller:
                 self.due[source] = math.inf  # until the answer arrives
                 threading.Thread(target=self.query, args=(source,), daemon=True).start()
 
+    def reload(self):
+        """Everything is due now, except what is already on its way."""
+        self.due = {source: due if due == math.inf else 0 for source, due in self.due.items()}
+        self.board.reloading = True
+
     def query(self, source):
         kind, what = source
         try:
@@ -745,6 +751,7 @@ class Poller:
                 save(what, data, now)
             self.due[source_result[0]] = now + (POLL_ACTIVE if kind == "dc" and moving else POLL_IDLE)
             changed = True
+        self.board.reloading = self.board.reloading and any(due in (0, math.inf) for due in self.due.values())
         return changed
 
 
@@ -762,7 +769,7 @@ class Rollout(App):
     BINDINGS = [
         ("k,up", "move(-1)"), ("j,down", "move(1)"), ("l,right", "peek"), ("h,left", "fold"),
         ("g", "move(-99)"), ("G", "move(99)"),  # gg works because the second g changes nothing
-        ("enter", "tool('sofka')"), ("9", "tool('k9s')"), ("a", "ack"), ("o", "pr"), ("q,ctrl+c", "quit"),
+        ("enter", "tool('sofka')"), ("9", "tool('k9s')"), ("r", "reload"), ("a", "ack"), ("o", "pr"), ("q,ctrl+c", "quit"),
         Binding("ctrl+right_square_bracket", "leave", priority=True),
     ]
 
@@ -836,6 +843,10 @@ class Rollout(App):
         if self.sel and self.sel[1] and self.sel[0] == self.peek:
             self.sel, self.peek = (self.peek, None), None
         self.show()
+
+    def action_reload(self):
+        self.poller.reload()
+        self.tick()
 
     def action_ack(self):
         self.pressed()
