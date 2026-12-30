@@ -45,16 +45,19 @@ from textual.binding import Binding
 from textual.widget import Widget
 from textual_tty import Terminal
 
-# repo, CI workflow, deployment (also its deploy/<name> dir and app label), short name
+# repo, CI workflow, deployment (also its deploy/<name> dir), short name, label of its pods with that same name
 SERVICES = [
-    ("seedtag/ssp-service", "goci.yml", "ssp-service", "ssp"),
-    ("seedtag/buying-engine-service", "goci.yml", "buying-engine-service", "be"),
-    ("seedtag/adx-data", "header-bidding-service-cicd.yml", "header-bidding-pricing-service", "hbp"),
-    ("seedtag/adx-data", "ad-unit-kpi-service-cicd.yml", "ad-unit-kpi-service", "kpi"),
+    ("seedtag/ssp-service", "goci.yml", "ssp-service", "ssp", "app"),
+    ("seedtag/buying-engine-service", "goci.yml", "buying-engine-service", "be", "app"),
+    ("seedtag/adx-data", "header-bidding-service-cicd.yml", "header-bidding-pricing-service", "hbp", "app"),
+    ("seedtag/adx-data", "ad-unit-kpi-service-cicd.yml", "ad-unit-kpi-service", "kpi", "app"),
+    ("seedtag/config-service", "ci.yml", "config-service", "cfg", "run"),
 ]
-SHORT = {dep: short for _, _, dep, short in SERVICES}
+SHORT = {dep: short for _, _, dep, short, _ in SERVICES}
+LABEL = {dep: label for _, _, dep, _, label in SERVICES}
 DCS = ["euw", "usc", "usw", "use", "ase"]
-APPS = f"app in ({','.join(SHORT)})"
+# one per label, since a selector cannot say "this label or that one"
+SELECTORS = [f"{label} in ({','.join(d for d in LABEL if LABEL[d] == label)})" for label in sorted(set(LABEL.values()))]
 
 MIN = 60
 POLL_ACTIVE, POLL_IDLE = 15, 60
@@ -74,7 +77,7 @@ STATE_DIR = Path.home() / ".local/state/rollout"
 
 TOOLS = {
     "sofka": lambda dep, dc: ["sofka", "--context", dc, "-n", "default", "pods", "--readonly"],
-    "k9s": lambda dep, dc: ["k9s", "--context", dc, "-n", "default", "-c", f"pods app={dep}", "--readonly", "--headless",
+    "k9s": lambda dep, dc: ["k9s", "--context", dc, "-n", "default", "-c", f"pods {LABEL[dep]}={dep}", "--readonly", "--headless",
                             "--logoless", "--crumbsless", "--splashless"],
 }
 
@@ -110,13 +113,14 @@ def mib(quantity):
 
 def read_dc(dc):
     kubectl = ["kubectl", "--context", dc, "-n", "default", "--request-timeout=20s"]
-    with ThreadPoolExecutor(3) as ex:
-        objs = ex.submit(run, *kubectl, "get", "deploy,rs", "-l", APPS, "-o", "json")
-        pods = ex.submit(run, *kubectl, "get", "pods", "-l", APPS, "--no-headers", "--chunk-size=0")
-        top = ex.submit(run, *kubectl, "top", "pods", "-l", APPS, "--no-headers")
+    with ThreadPoolExecutor() as ex:
+        objs = [ex.submit(run, *kubectl, "get", "deploy,rs", "-l", s, "-o", "json") for s in SELECTORS]
+        pods = [ex.submit(run, *kubectl, "get", "pods", "-l", s, "--no-headers", "--chunk-size=0") for s in SELECTORS]
+        top = [ex.submit(run, *kubectl, "top", "pods", "-l", s, "--no-headers") for s in SELECTORS]
     # Without memory the DC is still worth showing, but it never counts as stable.
-    top = "" if top.exception() else top.result()
-    reading = parse_dc(json.loads(objs.result())["items"], pods.result(), top, time.time())
+    top = "".join(f.result() for f in top if not f.exception())
+    items = [i for f in objs for i in json.loads(f.result())["items"]]
+    reading = parse_dc(items, "".join(f.result() for f in pods), top, time.time())
     # The table does not say why a container died, and asking for whole pods is slow.
     recent = sorted((d for r in reading.values() for d in r["deaths"] if time.time() - d[2] < 60 * MIN), key=lambda d: -d[2])
     if recent := {d[0]: d for d in recent[:20]}:
@@ -179,7 +183,7 @@ FAILED = ("failure", "timed_out", "startup_failure")
 
 
 def read_gh(service):
-    repo, workflow, dep, _ = service
+    repo, workflow, dep, *_ = service
     runs = json.loads(
         run("gh", "api", f"repos/{repo}/actions/workflows/{workflow}/runs?branch=main&per_page=20", "--jq",
             "[.workflow_runs[] | {id, sha: .head_sha, conclusion, created: .created_at, url: .html_url,"
@@ -886,7 +890,7 @@ class Rollout(App):
         self.typing.stop()
         if row > 2 and self.tool.size.height < 20:
             self.tool.port.input("\x05")  # ctrl-e hides its header
-        self.tool.port.input(f"/-l app={dep}\r")
+        self.tool.port.input(f"/-l {LABEL[dep]}={dep}\r")
 
     async def action_leave(self):
         if not self.tool:
